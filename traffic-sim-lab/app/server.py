@@ -18,15 +18,25 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
+import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
+
+# 兼容 ``python3 -I app/server.py``（隔离模式不把脚本目录加入 sys.path）
+# 与测试从 app 目录导入两种启动方式。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import scheduling  # noqa: E402
+from scheduling import Interval, Solution, Task, solve_schedule  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # 数据库结构
@@ -69,10 +79,13 @@ CREATE TABLE IF NOT EXISTS runs (
     experiment_id  TEXT NOT NULL REFERENCES experiments(id),
     status         TEXT NOT NULL CHECK(status IN ('active','paused','closed')),
     predecessor    TEXT REFERENCES runs(id),
+    source         TEXT NOT NULL DEFAULT 'manual' CHECK(source IN ('manual','lesson')),
+    lesson_id      TEXT,
     created_at     TEXT NOT NULL,
     paused_at      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_exp ON runs(experiment_id);
+-- idx_runs_lesson 在 _migrate 中创建（旧库需先 ALTER 补列）。
 
 CREATE TABLE IF NOT EXISTS grants (
     id           TEXT PRIMARY KEY,
@@ -169,6 +182,74 @@ CREATE TABLE IF NOT EXISTS idempotency (
     response     TEXT NOT NULL,
     created_at   TEXT NOT NULL
 );
+
+-- 值班员推进的整数分钟时钟（单行，id 恒为 1）。
+CREATE TABLE IF NOT EXISTS clock_state (
+    id    INTEGER PRIMARY KEY CHECK(id = 1),
+    minute INTEGER NOT NULL CHECK(minute >= 0)
+);
+INSERT OR IGNORE INTO clock_state(id, minute) VALUES (1, 0);
+
+-- 机器检修时段：左闭右开 [start_minute, end_minute)，按机器登记。
+CREATE TABLE IF NOT EXISTS maintenance_windows (
+    id            TEXT PRIMARY KEY,
+    machine_name  TEXT NOT NULL REFERENCES machines(name),
+    start_minute  INTEGER NOT NULL,
+    end_minute    INTEGER NOT NULL,
+    note          TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    CHECK(end_minute > start_minute AND start_minute >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_maintenance_machine
+    ON maintenance_windows(machine_name);
+
+-- 排课申请发布后的课表（一次申请一行，对应一个班级的一套顺序课次）。
+CREATE TABLE IF NOT EXISTS schedules (
+    id              TEXT PRIMARY KEY,
+    class_id        TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    created_minute  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_schedules_class ON schedules(class_id);
+
+-- 课次：发布时确定唯一的起止时刻（不移动）；status 生命周期
+-- planned（待开）-> running（到场开跑）；planned -> cancelled（仅未开跑可取消）。
+CREATE TABLE IF NOT EXISTS lessons (
+    id            TEXT PRIMARY KEY,
+    schedule_id   TEXT NOT NULL REFERENCES schedules(id),
+    class_id      TEXT NOT NULL,
+    seq           INTEGER NOT NULL,
+    experiment_id TEXT NOT NULL REFERENCES experiments(id),
+    status        TEXT NOT NULL CHECK(status IN ('planned','running','cancelled')),
+    candidates    TEXT NOT NULL,  -- JSON: [{"start":..,"end":..}, ...] 有限候选
+    start_minute  INTEGER NOT NULL,
+    end_minute    INTEGER NOT NULL,
+    run_id        TEXT REFERENCES runs(id),
+    start_mode    TEXT CHECK(start_mode IN ('start','resume')),
+    created_at    TEXT NOT NULL,
+    started_at    TEXT,
+    cancelled_at  TEXT,
+    UNIQUE(schedule_id, seq),
+    CHECK(end_minute > start_minute)
+);
+CREATE INDEX IF NOT EXISTS idx_lessons_class ON lessons(class_id);
+CREATE INDEX IF NOT EXISTS idx_lessons_exp ON lessons(experiment_id);
+CREATE INDEX IF NOT EXISTS idx_lessons_status ON lessons(status);
+
+-- 课次各分区的候选机器名单、发布求解给出的见证机位（可调换）、
+-- 到场开跑后固定的实际机器与授予记录。
+CREATE TABLE IF NOT EXISTS lesson_partitions (
+    id               TEXT PRIMARY KEY,
+    lesson_id        TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    partition_id     TEXT NOT NULL REFERENCES partitions(id),
+    partition_name   TEXT NOT NULL,
+    candidate_machines TEXT NOT NULL,  -- JSON: ["M1", ...]
+    planned_machine  TEXT,
+    actual_machine   TEXT,
+    grant_id         TEXT REFERENCES grants(id),
+    UNIQUE(lesson_id, partition_id)
+);
+CREATE INDEX IF NOT EXISTS idx_lp_lesson ON lesson_partitions(lesson_id);
 """
 
 
@@ -218,8 +299,23 @@ def configure(db_path: str) -> None:
         conn = connect()
         try:
             conn.executescript(SCHEMA)
+            _migrate(conn)
         finally:
             conn.close()
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """为旧版数据库补齐后加的列与索引（全新库的 SCHEMA 已含这些列）。"""
+    run_cols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)")}
+    if "source" not in run_cols:
+        conn.execute(
+            "ALTER TABLE runs ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
+    if "lesson_id" not in run_cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN lesson_id TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_runs_lesson ON runs(lesson_id)")
+    conn.execute(
+        "INSERT OR IGNORE INTO clock_state(id, minute) VALUES (1, 0)")
 
 
 def connect() -> sqlite3.Connection:
@@ -449,7 +545,467 @@ def compute_pause(conn: sqlite3.Connection, run: sqlite3.Row) -> dict:
     return dict(partitions=result_rows, messages=message_rows)
 
 
-# ------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 实训课表：逻辑时钟、检修登记、排程求解与到场放行
+# ---------------------------------------------------------------------------
+
+
+def current_minute(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT minute FROM clock_state WHERE id=1").fetchone()
+    return int(row["minute"]) if row is not None else 0
+
+
+def as_minute(value, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ApiError(400, "bad_request", f"{field} 必须是整数分钟")
+    if value < 0:
+        raise ApiError(400, "bad_request", f"{field} 不能为负数")
+    return value
+
+
+def parse_interval(obj, field: str) -> Interval:
+    """接受 {"start":s,"end":e}、{"start_minute":..,"end_minute":..} 或 [s,e]。"""
+    if isinstance(obj, (list, tuple)) and len(obj) == 2:
+        start_v, end_v = obj
+    elif isinstance(obj, dict):
+        start_v = obj.get("start", obj.get("start_minute", obj.get("start_at")))
+        end_v = obj.get("end", obj.get("end_minute", obj.get("end_at")))
+    else:
+        raise ApiError(400, "bad_request", f"{field} 必须是 {{start, end}} 形式的起止时刻")
+    start = as_minute(start_v, f"{field}.start")
+    end = as_minute(end_v, f"{field}.end")
+    if end <= start:
+        raise ApiError(400, "bad_request",
+                       f"{field} 的结束时刻必须晚于开始时刻（课时/检修均为左闭右开）")
+    return Interval(start, end)
+
+
+def load_maintenance(conn: sqlite3.Connection,
+                     extra=None) -> list[tuple[str, Interval]]:
+    windows = [
+        (r["machine_name"], Interval(r["start_minute"], r["end_minute"]))
+        for r in conn.execute("SELECT machine_name, start_minute, end_minute "
+                              "FROM maintenance_windows").fetchall()
+    ]
+    if extra is not None:
+        windows.append(extra)
+    return windows
+
+
+def maintenance_at(conn: sqlite3.Connection, minute: int) -> set[str]:
+    """当前分钟处于检修中的机器集合（[start,end) 且 start<=minute<end）。"""
+    return {
+        r["machine_name"]
+        for r in conn.execute(
+            "SELECT machine_name FROM maintenance_windows "
+            "WHERE start_minute<=? AND end_minute>?", (minute, minute)
+        ).fetchall()
+    }
+
+
+def machine_held(conn: sqlite3.Connection, machine: str) -> bool:
+    """机器是否仍被未确认退出的授予占用（含 active 与 pending_exit）。"""
+    return conn.execute(
+        "SELECT 1 FROM grants WHERE machine_name=? AND exited=0 LIMIT 1",
+        (machine,),
+    ).fetchone() is not None
+
+
+def idle_machines(conn: sqlite3.Connection, now: int,
+                  *, exclude_maintenance: bool = True) -> set[str]:
+    """此刻实际空闲的已登记机器：无 exited=0 授予，且（可选）不在当前检修中。"""
+    held = {
+        r["machine_name"]
+        for r in conn.execute(
+            "SELECT DISTINCT machine_name FROM grants WHERE exited=0"
+        ).fetchall()
+    }
+    machines = {r["name"] for r in conn.execute("SELECT name FROM machines").fetchall()}
+    idle = machines - held
+    if exclude_maintenance:
+        idle -= maintenance_at(conn, now)
+    return idle
+
+
+def lesson_partition_rows(conn: sqlite3.Connection, lesson_id: str):
+    return conn.execute(
+        "SELECT * FROM lesson_partitions WHERE lesson_id=? ORDER BY partition_name",
+        (lesson_id,),
+    ).fetchall()
+
+
+def lesson_phase(lesson: sqlite3.Row, now: int) -> str:
+    if lesson["status"] == "cancelled":
+        return "cancelled"
+    if lesson["status"] == "running":
+        return "running" if now < lesson["end_minute"] else "running_overtime"
+    if now < lesson["start_minute"]:
+        return "upcoming"
+    if now < lesson["end_minute"]:
+        return "open"  # 已进入课时、尚未开跑，可请求开跑
+    return "expired"  # 课时已结束且未开跑，不能补开
+
+
+def lesson_to_dict(conn: sqlite3.Connection, lesson: sqlite3.Row, now: int,
+                   *, tokens: dict | None = None) -> dict:
+    parts = lesson_partition_rows(conn, lesson["id"])
+    exp = conn.execute("SELECT name FROM experiments WHERE id=?",
+                       (lesson["experiment_id"],)).fetchone()
+    part_out = []
+    for p in parts:
+        grants = None
+        if p["grant_id"]:
+            g = conn.execute(
+                "SELECT g.process_token, g.exited, g.exit_at FROM grants g WHERE g.id=?",
+                (p["grant_id"],),
+            ).fetchone()
+            if g is not None:
+                grants = {"exited": g["exited"], "exit_at": g["exit_at"]}
+                if tokens is not None:
+                    grants["process_token"] = g["process_token"]
+        item = {
+            "partition": p["partition_name"],
+            "partition_id": p["partition_id"],
+            "candidate_machines": json.loads(p["candidate_machines"]),
+            "planned_machine": p["planned_machine"],
+            "actual_machine": p["actual_machine"],
+            "grant_id": p["grant_id"],
+        }
+        if grants is not None:
+            item["grant"] = grants
+        part_out.append(item)
+    return {
+        "lesson_id": lesson["id"],
+        "schedule_id": lesson["schedule_id"],
+        "class_id": lesson["class_id"],
+        "seq": lesson["seq"],
+        "experiment_id": lesson["experiment_id"],
+        "experiment_name": exp["name"] if exp else None,
+        "status": lesson["status"],
+        "phase": lesson_phase(lesson, now),
+        "candidate_times": json.loads(lesson["candidates"]),
+        "start": lesson["start_minute"],
+        "end": lesson["end_minute"],
+        "run_id": lesson["run_id"],
+        "mode": lesson["start_mode"],
+        "started_at": lesson["started_at"],
+        "cancelled_at": lesson["cancelled_at"],
+        "clock_minute": now,
+        "partitions": part_out,
+    }
+
+
+# -- 运行创建（手工开跑与课次开跑共用同一套授予 / 启动接跑状态逻辑） ----------
+
+def create_run_records(conn: sqlite3.Connection, experiment_id: str,
+                       assignments: dict, *, source: str = "manual",
+                       lesson_id: str | None = None,
+                       manual_guard: bool = False) -> dict:
+    """在当前写事务内创建一次运行并原子授予整组机位。
+
+    手工开跑（``manual_guard=True``）额外执行课表保护校验；
+    课次开跑的机位选配已由 ``choose_lesson_machines`` 完成剩余课表保证。
+    """
+    get_experiment(conn, experiment_id)
+    partitions = conn.execute(
+        "SELECT * FROM partitions WHERE experiment_id=?", (experiment_id,)
+    ).fetchall()
+    pnames = [p["name"] for p in partitions]
+    if set(assignments.keys()) != set(pnames):
+        raise ApiError(400, "assignment_mismatch",
+                       f"必须恰好为全部分区 {sorted(pnames)} 指定机器")
+    machines = list(assignments.values())
+    if len(set(machines)) != len(machines):
+        raise ApiError(409, "machine_reused", "同一运行内每台机器只能分配给一个分区")
+
+    predecessor = latest_run(conn, experiment_id)
+    if predecessor is None:
+        mode = "start"
+    elif predecessor["status"] == "paused":
+        mode = "resume"
+    else:
+        raise ApiError(409, "experiment_busy",
+                       f"实验已有状态为 {predecessor['status']} 的运行，无法启动新运行")
+
+    now = current_minute(conn)
+    current_maint = maintenance_at(conn, now)
+
+    # 整组机位一起授予：任一不可用就整体不开始。
+    for mname in machines:
+        if not conn.execute("SELECT 1 FROM machines WHERE name=?", (mname,)).fetchone():
+            raise ApiError(404, "machine_not_found", f"机器 {mname} 未登记")
+        if machine_held(conn, mname):
+            raise ApiError(409, "machine_unavailable", f"机器 {mname} 仍被占用")
+        if mname in current_maint:
+            raise ApiError(409, "machine_under_maintenance",
+                           f"机器 {mname} 当前处于检修时段，不能开跑")
+
+    if manual_guard:
+        manual_start_guard(conn, assignments, now)
+
+    run_id = new_id("run")
+    conn.execute(
+        "INSERT INTO runs(id, experiment_id, status, predecessor, source, lesson_id, created_at) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (run_id, experiment_id, "active",
+         predecessor["id"] if predecessor else None, source, lesson_id, now_iso()),
+    )
+
+    grants = []
+    for p in partitions:
+        mname = assignments[p["name"]]
+        token = uuid.uuid4().hex
+        grant_id = new_id("gr")
+        conn.execute(
+            "INSERT INTO grants(id, run_id, partition_id, machine_name, process_token) "
+            "VALUES (?,?,?,?,?)",
+            (grant_id, run_id, p["id"], mname, token),
+        )
+        # 0 进度检查点：启动/接跑所用状态即本次运行进度为零的检查点。
+        state = p["initial_state"]
+        if mode == "resume":
+            pr = conn.execute(
+                "SELECT state_label FROM pause_results "
+                "WHERE run_id=? AND partition_id=?",
+                (predecessor["id"], p["id"]),
+            ).fetchone()
+            state = pr["state_label"]
+        conn.execute(
+            "INSERT INTO checkpoints(id, run_id, partition_id, seq, state_label, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (new_id("cp"), run_id, p["id"], 0, state, now_iso()),
+        )
+        grants.append({"grant_id": grant_id, "partition": p["name"], "machine": mname,
+                       "process_token": token, "state_label": state})
+
+    if mode == "resume":
+        # 继承上一运行的暂停消息视图：舍弃的消息不再进入新运行。
+        for r in conn.execute(
+            "SELECT message_id, status FROM pause_messages WHERE run_id=?",
+            (predecessor["id"],),
+        ).fetchall():
+            if r["status"] in ("included", "redeliver"):
+                conn.execute(
+                    "INSERT INTO run_message_view(run_id, message_id, status) "
+                    "VALUES (?,?,?)",
+                    (run_id, r["message_id"], r["status"]),
+                )
+
+    return {"run_id": run_id, "mode": mode,
+            "predecessor": predecessor["id"] if predecessor else None,
+            "grants": grants}
+
+
+# -- 课表日历 -> 求解任务 -----------------------------------------------------
+
+def _lesson_task(conn, lesson: sqlite3.Row, now: int, *,
+                 interval: Interval | None = None,
+                 domain_override: dict | None = None,
+                 fixed_override: dict | None = None) -> Task:
+    parts = lesson_partition_rows(conn, lesson["id"])
+    pnames = [p["partition_name"] for p in parts]
+    if interval is None:
+        interval = Interval(lesson["start_minute"], lesson["end_minute"])
+    domains: dict[str, list[str]] = {}
+    fixed: dict[str, str] = {}
+    for p in parts:
+        domains[p["partition_name"]] = json.loads(p["candidate_machines"])
+        if lesson["status"] == "running" and p["actual_machine"]:
+            fixed[p["partition_name"]] = p["actual_machine"]
+    if domain_override is not None:
+        domains.update(domain_override)
+    if fixed_override is not None:
+        fixed.update(fixed_override)
+    return Task(
+        key=lesson["id"], class_id=lesson["class_id"],
+        experiment_id=lesson["experiment_id"],
+        intervals=[interval], partitions=pnames, domains=domains,
+        fixed=fixed or None,
+    )
+
+
+def existing_calendar_tasks(conn: sqlite3.Connection, now: int) -> list[Task]:
+    """所有仍需兑现的已发布课次：运行中固定机位；待开课时刻固定、机位可调。
+
+    已彻底结束（end<=now）且未开跑的课次成为历史，不参与未来排程。
+    """
+    tasks = []
+    for lesson in conn.execute(
+        "SELECT * FROM lessons WHERE status!='cancelled' ORDER BY seq, rowid"
+    ).fetchall():
+        if lesson["status"] == "planned" and lesson["end_minute"] <= now:
+            continue
+        tasks.append(_lesson_task(conn, lesson, now))
+    return tasks
+
+
+def publish_tasks(conn: sqlite3.Connection, now: int, class_id: str,
+                  new_sessions: list[dict]) -> list[Task]:
+    tasks = existing_calendar_tasks(conn, now)
+    for idx, s in enumerate(new_sessions):
+        tasks.append(Task(
+            key=f"new:{idx}", class_id=class_id,
+            experiment_id=s["experiment_id"],
+            intervals=s["intervals"], partitions=list(s["domains"].keys()),
+            domains=s["domains"], group="__publish__", seq=idx,
+        ))
+    return tasks
+
+
+def start_residual_tasks(conn: sqlite3.Connection, now: int,
+                        starting: sqlite3.Row, chosen: dict) -> list[Task]:
+    """开跑选配固定后，其余预约按公布时间安排所需的任务集。
+
+    正在开跑的课次用 ``[now, end)`` 作为其向前生效区间并固定所选机器；
+    其余课次保持公布区间；运行中的其他课次固定实际机位。
+    """
+    tasks = []
+    for lesson in conn.execute(
+        "SELECT * FROM lessons WHERE status!='cancelled' ORDER BY seq, rowid"
+    ).fetchall():
+        if lesson["id"] == starting["id"]:
+            continue
+        if lesson["status"] == "planned" and lesson["end_minute"] <= now:
+            continue
+        tasks.append(_lesson_task(conn, lesson, now))
+    tasks.append(_lesson_task(
+        conn, starting, now,
+        interval=Interval(now, starting["end_minute"]),
+        fixed_override=dict(chosen),
+    ))
+    return tasks
+
+
+def manual_guard_tasks(conn: sqlite3.Connection, now: int,
+                       taken: set[str]) -> list[Task]:
+    """手工开跑的余量保护任务集。
+
+    * 已进入课时、尚未开跑的课次：只能用手工取机之后“当下剩余的空闲机器”，
+      其向前区间截断为 ``[now, end)``；
+    * 未来才开课的课次：仍按公布日历与原始名单安排（到场再看实际退机）；
+    * 已开跑课次：固定实际机位；已过期未开跑课次不再需要机位。
+    """
+    remaining_idle = idle_machines(conn, now) - set(taken)
+    tasks = []
+    for lesson in conn.execute(
+        "SELECT * FROM lessons WHERE status!='cancelled' ORDER BY seq, rowid"
+    ).fetchall():
+        if lesson["status"] == "running":
+            tasks.append(_lesson_task(conn, lesson, now))
+            continue
+        start, end = lesson["start_minute"], lesson["end_minute"]
+        if now >= end:
+            continue  # 已过期，不能再开
+        parts = lesson_partition_rows(conn, lesson["id"])
+        pnames = [p["partition_name"] for p in parts]
+        domains = {p["partition_name"]: json.loads(p["candidate_machines"])
+                   for p in parts}
+        if start <= now < end:
+            # 紧急课次：机器域收缩到当下剩余空闲池，区间截断到 [now,end)。
+            domains = {
+                pn: [m for m in domains[pn] if m in remaining_idle]
+                for pn in pnames
+            }
+            tasks.append(_lesson_task(
+                conn, lesson, now,
+                interval=Interval(now, end), domain_override=domains,
+            ))
+        else:
+            tasks.append(_lesson_task(conn, lesson, now))
+    return tasks
+
+
+def manual_start_guard(conn: sqlite3.Connection, assignments: dict, now: int) -> None:
+    """原手工开跑的课表保护：
+
+    1. 不得使用已开跑课次已固定到本课时结束的机位（即使旧进程已提前确认退出，
+       日历固定在课时结束前仍然有效）；
+    2. 必须给已进入课时但尚未开跑的课次，用当下剩余空闲机器留得出整套
+       符合整个剩余课表的安排。
+    """
+    taken = set(assignments.values())
+    locked: set[str] = set()
+    for row in conn.execute(
+        "SELECT lp.actual_machine AS m FROM lesson_partitions lp "
+        "JOIN lessons l ON l.id=lp.lesson_id "
+        "WHERE l.status='running' AND l.end_minute>? AND lp.actual_machine IS NOT NULL",
+        (now,),
+    ).fetchall():
+        locked.add(row["m"])
+    clash = taken & locked
+    if clash:
+        raise ApiError(
+            409, "machine_locked_by_lesson",
+            f"机器 {sorted(clash)} 已被已开跑课次固定到本课时结束，手工开跑不能占用")
+
+    tasks = manual_guard_tasks(conn, now, taken)
+    if not tasks:
+        return
+    sol = solve_schedule(tasks, load_maintenance(conn))
+    if sol is None:
+        raise ApiError(
+            409, "manual_start_blocks_lesson",
+            "本次手工开跑占用的临时余量会使已进入课时、尚未开跑的课次"
+            "无法用剩余空闲机器组成符合整个剩余课表的安排，已拒绝")
+
+
+def apply_witness(conn: sqlite3.Connection, sol: Solution, tasks: list[Task]) -> None:
+    """把求解给出的机位见证写回待开课次（已开跑课次的实际机位不动）。"""
+    status_by_key = {t.key: None for t in tasks}
+    for lesson in conn.execute("SELECT id, status FROM lessons").fetchall():
+        status_by_key[lesson["id"]] = lesson["status"]
+    for task in tasks:
+        if task.key.startswith("new:") or task.key not in sol.assignments:
+            continue
+        if status_by_key.get(task.key) != "planned":
+            continue
+        for pname, machine in sol.assignments[task.key].items():
+            conn.execute(
+                "UPDATE lesson_partitions SET planned_machine=? "
+                "WHERE lesson_id=? AND partition_name=?",
+                (machine, task.key, pname),
+            )
+
+
+def choose_lesson_machines(conn: sqlite3.Connection, lesson: sqlite3.Row,
+                           now: int) -> tuple[dict, list[dict]]:
+    """为到场课次选择此刻实际空闲、且固定后其余预约仍可按公布时间安排的整机组。
+
+    返回 ``(assignments, eligible)``；无可行组合时抛 409（可稍后重试）。
+    """
+    parts = lesson_partition_rows(conn, lesson["id"])
+    pnames = [p["partition_name"] for p in parts]
+    current_maint = maintenance_at(conn, now)
+    eligible: dict[str, list[str]] = {}
+    for p in parts:
+        candidates = json.loads(p["candidate_machines"])
+        ok = []
+        for m in candidates:
+            if m in current_maint or machine_held(conn, m):
+                continue
+            ok.append(m)
+        eligible[p["partition_name"]] = ok
+
+    if any(not eligible[p] for p in pnames):
+        raise ApiError(
+            409, "no_machine_available",
+            "各分区此刻没有同时满足空闲与检修要求的机器，可稍后重试，预约保留")
+
+    maintenance = load_maintenance(conn)
+    for combo in itertools.product(*[eligible[p] for p in pnames]):
+        if len(set(combo)) != len(combo):
+            continue  # 同一台机器不能同时给两个分区
+        chosen = dict(zip(pnames, combo))
+        tasks = start_residual_tasks(conn, now, lesson, chosen)
+        if solve_schedule(tasks, maintenance) is not None:
+            return chosen, [{"partition": p, "eligible": eligible[p]} for p in pnames]
+
+    raise ApiError(
+        409, "no_machine_available",
+        "当前空闲机位无法组成一套并保证其余预约按公布时间安排，可稍后重试，预约保留")
+
+
+# ---------------------------------------------------------------------------
 # HTTP 处理器
 # ---------------------------------------------------------------------------
 
@@ -547,6 +1103,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.list_machines(conn)
         if path == "/experiments":
             return self.list_experiments(conn)
+        if path in ("/clock", "/time"):
+            return self.get_clock(conn)
+        if path in ("/maintenance", "/maintenances", "/maintenance-windows"):
+            return self.list_maintenance(conn)
+        if path == "/schedules":
+            return self.list_schedules(conn)
+        if path == "/lessons":
+            return self.list_lessons(conn)
 
         m = re.fullmatch(r"/experiments/([^/]+)", path)
         if m:
@@ -560,6 +1124,15 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/experiments/([^/]+)/runs/([^/]+)/pause", path)
         if m:
             return self.get_pause(conn, m.group(1), m.group(2))
+        m = re.fullmatch(r"/schedules/([^/]+)", path)
+        if m:
+            return self.get_schedule(conn, m.group(1))
+        m = re.fullmatch(r"/lessons/([^/]+)", path)
+        if m:
+            return self.get_lesson(conn, m.group(1))
+        m = re.fullmatch(r"/classes/([^/]+)/schedules", path)
+        if m:
+            return self.list_class_schedules(conn, m.group(1))
         m = re.fullmatch(r"/process/shutdown", path)
         if m:
             return self.get_shutdown(conn)
@@ -579,6 +1152,12 @@ class Handler(BaseHTTPRequestHandler):
             (r"^/process/apply$", self.apply_message),
             (r"^/process/checkpoints$", self.register_checkpoint),
             (r"^/process/shutdown/ack$", self.ack_exit),
+            (r"^/(?:clock|time)(?:/advance)?$", self.advance_clock),
+            (r"^/maintenance(?:-windows|s)?$", self.create_maintenance),
+            (r"^/schedules$", self.publish_schedule),
+            (r"^/lessons/([^/]+)/start$", self.start_lesson),
+            (r"^/lessons/([^/]+)/cancel$", self.cancel_lesson),
+            (r"^/lessons/([^/]+)/plan$", self.plan_lesson),
         ]
         for pattern, handler in routes:
             m = re.fullmatch(pattern, path)
@@ -714,93 +1293,16 @@ class Handler(BaseHTTPRequestHandler):
     # 启动 / 接跑
     # ------------------------------------------------------------------
     def create_run(self, conn, body, experiment_id):
-        exp = get_experiment(conn, experiment_id)
         assignments = body.get("assignments")
         if not isinstance(assignments, dict) or not assignments:
             raise ApiError(400, "bad_request", "assignments 必须是 {分区名: 机器名} 对象")
-
-        partitions = conn.execute(
-            "SELECT * FROM partitions WHERE experiment_id=?", (experiment_id,)
-        ).fetchall()
-        pnames = [p["name"] for p in partitions]
-        if set(assignments.keys()) != set(pnames):
-            raise ApiError(400, "assignment_mismatch",
-                           f"必须恰好为全部分区 {sorted(pnames)} 指定机器")
-        machines = list(assignments.values())
-        if len(set(machines)) != len(machines):
-            raise ApiError(409, "machine_reused", "同一运行内每台机器只能分配给一个分区")
-
-        predecessor = latest_run(conn, experiment_id)
-        if predecessor is None:
-            mode = "start"
-        elif predecessor["status"] == "paused":
-            mode = "resume"
-        else:
-            raise ApiError(409, "experiment_busy",
-                           f"实验已有状态为 {predecessor['status']} 的运行，无法启动新运行")
-
-        # 整组机位一起授予：任一不可用就整体不开始。
-        for mname in machines:
-            if not conn.execute("SELECT 1 FROM machines WHERE name=?", (mname,)).fetchone():
-                raise ApiError(404, "machine_not_found", f"机器 {mname} 未登记")
-            held = conn.execute(
-                "SELECT 1 FROM grants g JOIN runs r ON r.id=g.run_id "
-                "WHERE g.machine_name=? AND g.exited=0",
-                (mname,),
-            ).fetchone()
-            if held:
-                raise ApiError(409, "machine_unavailable", f"机器 {mname} 仍被占用")
-
-        run_id = new_id("run")
-        conn.execute(
-            "INSERT INTO runs(id, experiment_id, status, predecessor, created_at) "
-            "VALUES (?,?,?,?,?)",
-            (run_id, experiment_id, "active",
-             predecessor["id"] if predecessor else None, now_iso()),
+        # 原手工开跑：遵守当前检修与已开课次机位，并为已进入课时的待开课次
+        # 保留一套符合整个剩余课表的安排。
+        info = create_run_records(
+            conn, experiment_id, assignments,
+            source="manual", manual_guard=True,
         )
-
-        grants = []
-        for p in partitions:
-            mname = assignments[p["name"]]
-            token = uuid.uuid4().hex
-            conn.execute(
-                "INSERT INTO grants(id, run_id, partition_id, machine_name, process_token) "
-                "VALUES (?,?,?,?,?)",
-                (new_id("gr"), run_id, p["id"], mname, token),
-            )
-            # 0 进度检查点：启动/接跑所用状态即本次运行进度为零的检查点。
-            state = p["initial_state"]
-            if mode == "resume":
-                pr = conn.execute(
-                    "SELECT state_label FROM pause_results "
-                    "WHERE run_id=? AND partition_id=?",
-                    (predecessor["id"], p["id"]),
-                ).fetchone()
-                state = pr["state_label"]
-            conn.execute(
-                "INSERT INTO checkpoints(id, run_id, partition_id, seq, state_label, created_at) "
-                "VALUES (?,?,?,?,?,?)",
-                (new_id("cp"), run_id, p["id"], 0, state, now_iso()),
-            )
-            grants.append({"partition": p["name"], "machine": mname,
-                           "process_token": token, "state_label": state})
-
-        if mode == "resume":
-            # 继承上一运行的暂停消息视图：舍弃的消息不再进入新运行。
-            for r in conn.execute(
-                "SELECT message_id, status FROM pause_messages WHERE run_id=?",
-                (predecessor["id"],),
-            ).fetchall():
-                if r["status"] in ("included", "redeliver"):
-                    conn.execute(
-                        "INSERT INTO run_message_view(run_id, message_id, status) "
-                        "VALUES (?,?,?)",
-                        (run_id, r["message_id"], r["status"]),
-                    )
-
-        return 201, {"run_id": run_id, "mode": mode,
-                     "predecessor": predecessor["id"] if predecessor else None,
-                     "grants": grants}
+        return 201, info
 
     def get_run(self, conn, experiment_id, run_id):
         get_experiment(conn, experiment_id)
@@ -1113,6 +1615,436 @@ class Handler(BaseHTTPRequestHandler):
         )
         return 200, {"grant_id": grant["id"], "machine": grant["machine_name"],
                      "status": "released"}
+
+    # ------------------------------------------------------------------
+    # 实训课表：逻辑时钟
+    # ------------------------------------------------------------------
+    def get_clock(self, conn):
+        return self._send_json(200, {"minute": current_minute(conn)})
+
+    def advance_clock(self, conn, body):
+        now = current_minute(conn)
+        increment = body.get("minutes", body.get("advance", body.get("delta")))
+        if increment is not None:
+            if isinstance(increment, bool) or not isinstance(increment, int) \
+                    or increment <= 0:
+                raise ApiError(400, "bad_request", "推进分钟数必须是正整数")
+            conn.execute("UPDATE clock_state SET minute=minute+? WHERE id=1",
+                         (increment,))
+            minute = now + increment
+            return 200, {"minute": minute, "advanced": increment}
+        target = body.get("minute", body.get("to"))
+        if target is not None:
+            target = as_minute(target, "minute")
+            if target < now:
+                raise ApiError(409, "clock_moves_backward",
+                               f"时钟只能向前推进：当前 {now}，请求 {target}")
+            conn.execute("UPDATE clock_state SET minute=? WHERE id=1", (target,))
+            return 200, {"minute": target, "advanced": target - now}
+        raise ApiError(400, "bad_request",
+                       "必须提供正整数 minutes（推进量）或 minute（目标时刻）")
+
+    # ------------------------------------------------------------------
+    # 检修登记
+    # ------------------------------------------------------------------
+    def create_maintenance(self, conn, body):
+        machine = body.get("machine", body.get("machine_name"))
+        if not isinstance(machine, str) or not machine.strip():
+            raise ApiError(400, "bad_request", "字段 machine 必须是非空字符串")
+        machine = machine.strip()
+        if not conn.execute("SELECT 1 FROM machines WHERE name=?", (machine,)).fetchone():
+            raise ApiError(404, "machine_not_found", f"机器 {machine} 未登记")
+        interval = parse_interval(body, "maintenance")
+        note = body.get("note", "")
+        if not isinstance(note, str):
+            raise ApiError(400, "bad_request", "note 必须是字符串")
+
+        now = current_minute(conn)
+        # 登记未来（及任何）检修前，用加入该窗口后的完整日历重解：
+        # 若已发布课表因此无解，拒绝登记且不写入。
+        tasks = existing_calendar_tasks(conn, now)
+        maintenance = load_maintenance(conn, extra=(machine, interval))
+        sol = solve_schedule(tasks, maintenance)
+        if sol is None:
+            raise ApiError(
+                409, "maintenance_conflict",
+                f"检修 {machine} [{interval.start},{interval.end}) 会让已发布课表"
+                "（含已开跑课次的固定机位）无法兑现，拒绝该次登记")
+
+        mid = new_id("mt")
+        conn.execute(
+            "INSERT INTO maintenance_windows(id, machine_name, start_minute, "
+            "end_minute, note, created_at) VALUES (?,?,?,?,?,?)",
+            (mid, machine, interval.start, interval.end, note, now_iso()),
+        )
+        apply_witness(conn, sol, tasks)
+        return 201, {"maintenance_id": mid, "machine": machine,
+                     "start": interval.start, "end": interval.end,
+                     "note": note, "status": "registered"}
+
+    def list_maintenance(self, conn):
+        qs = parse_qs(urlparse(self.path).query)
+        machine = (qs.get("machine") or [None])[0]
+        if machine:
+            rows = conn.execute(
+                "SELECT * FROM maintenance_windows WHERE machine_name=? "
+                "ORDER BY start_minute, id", (machine,)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM maintenance_windows ORDER BY start_minute, id"
+            ).fetchall()
+        now = current_minute(conn)
+        return self._send_json(200, {
+            "clock_minute": now,
+            "maintenance": [
+                {"maintenance_id": r["id"], "machine": r["machine_name"],
+                 "start": r["start_minute"], "end": r["end_minute"],
+                 "note": r["note"], "created_at": r["created_at"],
+                 "active_now": r["start_minute"] <= now < r["end_minute"]}
+                for r in rows
+            ],
+        })
+
+    # ------------------------------------------------------------------
+    # 课表发布与查询
+    # ------------------------------------------------------------------
+    def publish_schedule(self, conn, body):
+        class_id = body.get("class_id", body.get("class_no", body.get("class")))
+        if not isinstance(class_id, str) or not class_id.strip():
+            raise ApiError(400, "bad_request", "字段 class_id 必须是非空班级编号")
+        class_id = class_id.strip()
+        sessions = body.get("sessions", body.get("lessons", body.get("items")))
+        if not isinstance(sessions, list) or not sessions:
+            raise ApiError(400, "bad_request",
+                           "sessions 必须是非空数组，元素按授课顺序排列")
+
+        now = current_minute(conn)
+        parsed: list[dict] = []
+        for idx, raw in enumerate(sessions):
+            if not isinstance(raw, dict):
+                raise ApiError(400, "bad_request", f"sessions[{idx}] 必须是对象")
+            exp_id = raw.get("experiment_id", raw.get("experiment"))
+            if not isinstance(exp_id, str) or not exp_id.strip():
+                raise ApiError(400, "bad_request",
+                               f"sessions[{idx}] 缺少 experiment_id")
+            exp_id = exp_id.strip()
+            get_experiment(conn, exp_id)  # 不存在 -> 404
+
+            cand_raw = raw.get("candidate_times",
+                               raw.get("candidates", raw.get("times")))
+            if not isinstance(cand_raw, list) or not cand_raw:
+                raise ApiError(400, "bad_request",
+                               f"sessions[{idx}] 的 candidate_times 必须是非空候选时刻数组")
+            intervals = [
+                parse_interval(c, f"sessions[{idx}].candidate_times[{j}]")
+                for j, c in enumerate(cand_raw)
+            ]
+            for iv in intervals:
+                if iv.start < now:
+                    raise ApiError(
+                        400, "candidate_before_now",
+                        f"课次 {idx + 1} 的候选开始时刻 {iv.start} 早于当前分钟 {now}")
+
+            mach_raw = raw.get("machines",
+                               raw.get("machine_lists", raw.get("partition_machines")))
+            if not isinstance(mach_raw, dict) or not mach_raw:
+                raise ApiError(400, "bad_request",
+                               f"sessions[{idx}] 的 machines 必须是 {{分区名: [机器名...]}}")
+            partitions = conn.execute(
+                "SELECT id, name FROM partitions WHERE experiment_id=? ORDER BY name",
+                (exp_id,)).fetchall()
+            pnames = [p["name"] for p in partitions]
+            if set(mach_raw.keys()) != set(pnames):
+                raise ApiError(
+                    400, "assignment_mismatch",
+                    f"课次 {idx + 1} 必须为实验全部分区 {sorted(pnames)} 提供可用机器名单")
+            domains: dict[str, list[str]] = {}
+            for pname in pnames:
+                lst = mach_raw[pname]
+                if not isinstance(lst, list) or not lst:
+                    raise ApiError(400, "bad_request",
+                                   f"sessions[{idx}] 分区 {pname} 的机器名单必须是非空数组")
+                names: list[str] = []
+                for m in lst:
+                    if not isinstance(m, str) or not m.strip():
+                        raise ApiError(400, "bad_request",
+                                       f"sessions[{idx}] 分区 {pname} 的机器名必须是非空字符串")
+                    m = m.strip()
+                    if not conn.execute("SELECT 1 FROM machines WHERE name=?", (m,)).fetchone():
+                        raise ApiError(404, "machine_not_found",
+                                       f"机器 {m} 未登记（课次 {idx + 1}，分区 {pname}）")
+                    if m not in names:
+                        names.append(m)
+                domains[pname] = names
+            parsed.append({"experiment_id": exp_id, "intervals": intervals,
+                           "domains": domains, "pnames": pnames,
+                           "partition_ids": {p["name"]: p["id"] for p in partitions}})
+
+        # 所有新课次 + 此前已发布课时一起求解；任何一个无解则整体拒绝、不落库。
+        tasks = publish_tasks(conn, now, class_id, parsed)
+        sol = solve_schedule(tasks, load_maintenance(conn))
+        if sol is None:
+            raise ApiError(
+                409, "schedule_unfeasible",
+                "全部课次无法在候选时刻、各分区机器名单、检修时段与既有课表约束下"
+                "整体排定（或会使此前已发布课时无法兑现）")
+
+        schedule_id = new_id("sch")
+        conn.execute(
+            "INSERT INTO schedules(id, class_id, created_at, created_minute) "
+            "VALUES (?,?,?,?)",
+            (schedule_id, class_id, now_iso(), now),
+        )
+        lesson_ids: list[str] = []
+        for idx, s in enumerate(parsed):
+            key = f"new:{idx}"
+            ci = sol.time_choice[key]
+            iv = s["intervals"][ci]
+            lesson_id = new_id("lsn")
+            conn.execute(
+                "INSERT INTO lessons(id, schedule_id, class_id, seq, experiment_id, "
+                "status, candidates, start_minute, end_minute, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (lesson_id, schedule_id, class_id, idx, s["experiment_id"],
+                 "planned",
+                 json.dumps([i.as_dict() for i in s["intervals"]], ensure_ascii=False),
+                 iv.start, iv.end, now_iso()),
+            )
+            for pname in s["pnames"]:
+                machine = sol.assignments[key][pname]
+                conn.execute(
+                    "INSERT INTO lesson_partitions(id, lesson_id, partition_id, "
+                    "partition_name, candidate_machines, planned_machine) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (new_id("lp"), lesson_id, s["partition_ids"][pname], pname,
+                     json.dumps(s["domains"][pname], ensure_ascii=False), machine),
+                )
+            lesson_ids.append(lesson_id)
+
+        # 求解可能调换了此前待开课次的见证机位（已发布时段不移动）。
+        apply_witness(conn, sol, tasks)
+
+        lessons_out = []
+        for lid in lesson_ids:
+            row = conn.execute("SELECT * FROM lessons WHERE id=?", (lid,)).fetchone()
+            lessons_out.append(lesson_to_dict(conn, row, now))
+        return 201, {"schedule_id": schedule_id, "class_id": class_id,
+                     "clock_minute": now, "lessons": lessons_out}
+
+    def _schedule_summary(self, conn, row) -> dict:
+        now = current_minute(conn)
+        lessons = conn.execute(
+            "SELECT * FROM lessons WHERE schedule_id=? ORDER BY seq", (row["id"],)
+        ).fetchall()
+        return {
+            "schedule_id": row["id"], "class_id": row["class_id"],
+            "created_at": row["created_at"], "created_minute": row["created_minute"],
+            "clock_minute": now,
+            "lessons": [
+                {"lesson_id": l["id"], "seq": l["seq"],
+                 "experiment_id": l["experiment_id"],
+                 "start": l["start_minute"], "end": l["end_minute"],
+                 "status": l["status"], "phase": lesson_phase(l, now),
+                 "run_id": l["run_id"]}
+                for l in lessons
+            ],
+        }
+
+    def list_schedules(self, conn):
+        rows = conn.execute("SELECT * FROM schedules ORDER BY created_at, rowid").fetchall()
+        return self._send_json(200, {
+            "clock_minute": current_minute(conn),
+            "schedules": [self._schedule_summary(conn, r) for r in rows],
+        })
+
+    def get_schedule(self, conn, schedule_id):
+        row = conn.execute("SELECT * FROM schedules WHERE id=?", (schedule_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "not_found", "课表不存在")
+        now = current_minute(conn)
+        lessons = conn.execute(
+            "SELECT * FROM lessons WHERE schedule_id=? ORDER BY seq", (schedule_id,)
+        ).fetchall()
+        return self._send_json(200, {
+            "schedule": dict(row), "clock_minute": now,
+            "lessons": [lesson_to_dict(conn, l, now) for l in lessons],
+        })
+
+    def list_class_schedules(self, conn, class_id):
+        rows = conn.execute(
+            "SELECT * FROM schedules WHERE class_id=? ORDER BY created_at, rowid",
+            (class_id,)).fetchall()
+        return self._send_json(200, {
+            "class_id": class_id, "clock_minute": current_minute(conn),
+            "schedules": [self._schedule_summary(conn, r) for r in rows],
+        })
+
+    def list_lessons(self, conn):
+        qs = parse_qs(urlparse(self.path).query)
+        class_id = (qs.get("class_id") or [None])[0]
+        status = (qs.get("status") or [None])[0]
+        sql = "SELECT * FROM lessons WHERE 1=1"
+        args: list = []
+        if class_id:
+            sql += " AND class_id=?"
+            args.append(class_id)
+        if status:
+            if status not in ("planned", "running", "cancelled"):
+                raise ApiError(400, "bad_request", "status 只能是 planned/running/cancelled")
+            sql += " AND status=?"
+            args.append(status)
+        sql += " ORDER BY start_minute, seq, rowid"
+        now = current_minute(conn)
+        rows = conn.execute(sql, args).fetchall()
+        return self._send_json(200, {
+            "clock_minute": now,
+            "lessons": [lesson_to_dict(conn, l, now) for l in rows],
+        })
+
+    def get_lesson(self, conn, lesson_id):
+        row = conn.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "not_found", "课次不存在")
+        return self._send_json(
+            200, {"lesson": lesson_to_dict(conn, row, current_minute(conn))})
+
+    # ------------------------------------------------------------------
+    # 到场放行：课次开跑 / 取消 / 调换未开跑机位
+    # ------------------------------------------------------------------
+    def _started_receipt(self, conn, lesson: sqlite3.Row) -> dict:
+        grants = conn.execute(
+            "SELECT g.id AS grant_id, p.name AS partition, "
+            "g.machine_name AS machine, g.process_token AS process_token, "
+            "g.exited AS exited, cp.state_label AS state_label "
+            "FROM grants g JOIN partitions p ON p.id=g.partition_id "
+            "LEFT JOIN checkpoints cp ON cp.run_id=g.run_id "
+            "  AND cp.partition_id=g.partition_id AND cp.seq=0 "
+            "WHERE g.run_id=? ORDER BY p.name",
+            (lesson["run_id"],),
+        ).fetchall()
+        return {"lesson_id": lesson["id"], "status": "running",
+                "already_started": True, "run_id": lesson["run_id"],
+                "mode": lesson["start_mode"],
+                "grants": [dict(g) for g in grants]}
+
+    def start_lesson(self, conn, body, lesson_id):
+        lesson = conn.execute("SELECT * FROM lessons WHERE id=?",
+                              (lesson_id,)).fetchone()
+        if lesson is None:
+            raise ApiError(404, "not_found", "课次不存在")
+        now = current_minute(conn)
+
+        if lesson["status"] == "cancelled":
+            raise ApiError(409, "lesson_cancelled", "课次已取消，不能开跑")
+        if lesson["status"] == "running":
+            # 每个课次只能开跑一次；换请求号重放也取回原运行凭据。
+            return 200, self._started_receipt(conn, lesson)
+
+        if now < lesson["start_minute"]:
+            raise ApiError(
+                409, "lesson_not_open",
+                f"课次尚未到开始时刻 {lesson['start_minute']}（当前分钟 {now}）；"
+                "请在课时 [start,end) 内到场开跑")
+        if now >= lesson["end_minute"]:
+            raise ApiError(
+                409, "lesson_expired",
+                f"课次课时 [{lesson['start_minute']},{lesson['end_minute']}) "
+                f"已结束（当前 {now}），未开跑不能补开")
+
+        # 选择此刻实际空闲、且固定后其余预约仍可按公布时间安排的整组机器。
+        chosen, _eligible = choose_lesson_machines(conn, lesson, now)
+
+        # 发放现有运行与进程凭据；启动/接跑状态沿用该实验本应采用的模式。
+        info = create_run_records(
+            conn, lesson["experiment_id"], chosen,
+            source="lesson", lesson_id=lesson_id, manual_guard=False,
+        )
+        conn.execute(
+            "UPDATE lessons SET status='running', run_id=?, start_mode=?, "
+            "started_at=? WHERE id=?",
+            (info["run_id"], info["mode"], now_iso(), lesson_id),
+        )
+        grants_by_part = {g["partition"]: g for g in info["grants"]}
+        for p in lesson_partition_rows(conn, lesson_id):
+            g = grants_by_part[p["partition_name"]]
+            conn.execute(
+                "UPDATE lesson_partitions SET actual_machine=?, grant_id=?, "
+                "planned_machine=COALESCE(planned_machine, ?) WHERE id=?",
+                (chosen[p["partition_name"]], g["grant_id"],
+                 chosen[p["partition_name"]], p["id"]),
+            )
+
+        fresh = conn.execute("SELECT * FROM lessons WHERE id=?",
+                             (lesson_id,)).fetchone()
+        detail = lesson_to_dict(conn, fresh, now)
+        return 201, {
+            "lesson_id": lesson_id, "status": "running",
+            "clock_minute": now, "run_id": info["run_id"],
+            "mode": info["mode"], "predecessor": info["predecessor"],
+            "grants": info["grants"], "lesson": detail,
+        }
+
+    def cancel_lesson(self, conn, body, lesson_id):
+        lesson = conn.execute("SELECT * FROM lessons WHERE id=?",
+                              (lesson_id,)).fetchone()
+        if lesson is None:
+            raise ApiError(404, "not_found", "课次不存在")
+        if lesson["status"] == "cancelled":
+            return 200, {"lesson_id": lesson_id, "status": "cancelled",
+                         "already_cancelled": True}
+        if lesson["status"] == "running":
+            raise ApiError(
+                409, "lesson_started",
+                "课次已经开跑，实际分机已固定到本课时结束，不能取消")
+        conn.execute(
+            "UPDATE lessons SET status='cancelled', cancelled_at=? WHERE id=?",
+            (now_iso(), lesson_id),
+        )
+        return 200, {"lesson_id": lesson_id, "status": "cancelled"}
+
+    def plan_lesson(self, conn, body, lesson_id):
+        """调换尚未开跑课次的计划机位；调换后整个剩余日历仍须可安排。"""
+        lesson = conn.execute("SELECT * FROM lessons WHERE id=?",
+                              (lesson_id,)).fetchone()
+        if lesson is None:
+            raise ApiError(404, "not_found", "课次不存在")
+        if lesson["status"] != "planned":
+            raise ApiError(409, "lesson_locked",
+                           "只有尚未开跑的课次可以调换机位")
+        assignments = body.get("assignments")
+        if not isinstance(assignments, dict) or not assignments:
+            raise ApiError(400, "bad_request",
+                           "assignments 必须是 {分区名: 机器名} 对象")
+        parts = lesson_partition_rows(conn, lesson_id)
+        pnames = [p["partition_name"] for p in parts]
+        if set(assignments.keys()) != set(pnames):
+            raise ApiError(400, "assignment_mismatch",
+                           f"必须恰好为全部分区 {sorted(pnames)} 指定机器")
+        machines = list(assignments.values())
+        if len(set(machines)) != len(machines):
+            raise ApiError(409, "machine_reused", "同一课次内每台机器只能给一个分区")
+        for p in parts:
+            m = assignments[p["partition_name"]]
+            if m not in json.loads(p["candidate_machines"]):
+                raise ApiError(409, "machine_not_in_list",
+                               f"机器 {m} 不在分区 {p['partition_name']} 的候选名单内")
+            if not conn.execute("SELECT 1 FROM machines WHERE name=?", (m,)).fetchone():
+                raise ApiError(404, "machine_not_found", f"机器 {m} 未登记")
+
+        now = current_minute(conn)
+        tasks = [t for t in existing_calendar_tasks(conn, now)
+                 if t.key != lesson_id]
+        tasks.append(_lesson_task(conn, lesson, now,
+                                  fixed_override=dict(assignments)))
+        sol = solve_schedule(tasks, load_maintenance(conn))
+        if sol is None:
+            raise ApiError(409, "plan_infeasible",
+                           "该机位调换会使整个剩余课表无法按公布时间安排，已拒绝")
+        apply_witness(conn, sol, tasks)
+        fresh = conn.execute("SELECT * FROM lessons WHERE id=?",
+                             (lesson_id,)).fetchone()
+        return 200, {"lesson": lesson_to_dict(conn, fresh, now),
+                     "status": "planned", "rearranged": True}
 
 
 def build_server(db_path: str, port: int = 0) -> ThreadingHTTPServer:
