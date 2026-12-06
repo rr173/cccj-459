@@ -37,6 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import scheduling  # noqa: E402
 from scheduling import Interval, Solution, Task, solve_schedule  # noqa: E402
+import stepmode  # noqa: E402  # 步结算模式（逻辑步 / 指令版本 / 暂定失效级联）
 
 # ---------------------------------------------------------------------------
 # 数据库结构
@@ -299,6 +300,7 @@ def configure(db_path: str) -> None:
         conn = connect()
         try:
             conn.executescript(SCHEMA)
+            conn.executescript(stepmode.STEP_SCHEMA)
             _migrate(conn)
         finally:
             conn.close()
@@ -396,6 +398,19 @@ def assert_active_run(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row:
     if run["status"] != "active":
         raise ApiError(409, "run_not_active", f"运行当前状态为 {run['status']}，不再接受进度回报")
     return run
+
+
+def assert_legacy_endpoints_blocked(conn: sqlite3.Connection, grant: sqlite3.Row) -> None:
+    """步结算模式启用后，旧的逐条消息 / 检查点接口不得绕过步结算。"""
+    if conn.execute(
+        "SELECT 1 FROM step_mode WHERE experiment_id=?",
+        (grant["experiment_id"],),
+    ).fetchone() is not None:
+        raise ApiError(
+            409, "step_mode_active",
+            "该实验已启用步结算模式：原 /process/messages、/process/inbox、"
+            "/process/apply、/process/checkpoints 不再参与结算；"
+            "请改用 GET /process/step-basis 读取依据、POST /process/step-submit 回报")
 
 
 # ---------------------------------------------------------------------------
@@ -1037,6 +1052,8 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
         except ApiError as e:
             self._error(e)
+        except stepmode.StepError as e:
+            self._error(ApiError(e.status, e.code, e.message))
         except Exception as e:  # noqa: BLE001
             self._error(ApiError(500, "internal_error", str(e)))
 
@@ -1092,6 +1109,8 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
         except ApiError as e:
             self._error(e)
+        except stepmode.StepError as e:
+            self._error(ApiError(e.status, e.code, e.message))
         except json.JSONDecodeError:
             self._error(ApiError(400, "bad_request", "请求体不是合法 JSON"))
         except Exception as e:  # noqa: BLE001
@@ -1139,6 +1158,38 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/process/inbox", path)
         if m:
             return self.get_inbox(conn)
+
+        # -- 步结算模式（step mode）查询 --
+        m = re.fullmatch(r"/experiments/([^/]+)/step-mode", path)
+        if m:
+            return self.get_step_mode(conn, m.group(1))
+        m = re.fullmatch(r"/experiments/([^/]+)/step-instructions", path)
+        if m:
+            return self.list_step_instructions(conn, m.group(1))
+        m = re.fullmatch(r"/experiments/([^/]+)/step-progress", path)
+        if m:
+            return self.step_progress(conn, m.group(1))
+        m = re.fullmatch(r"/experiments/([^/]+)/step-overview", path)
+        if m:
+            return self.step_overview(conn, m.group(1))
+        m = re.fullmatch(r"/experiments/([^/]+)/step/progress", path)
+        if m:
+            return self.step_progress(conn, m.group(1))
+        m = re.fullmatch(r"/experiments/([^/]+)/step/instructions", path)
+        if m:
+            return self.list_step_instructions(conn, m.group(1))
+        m = re.fullmatch(r"/experiments/([^/]+)/step", path)
+        if m:
+            return self.step_overview(conn, m.group(1))
+        m = re.fullmatch(r"/process/step-basis", path) or \
+            re.fullmatch(r"/process/step/basis", path) or \
+            re.fullmatch(r"/process/step", path)
+        if m:
+            return self.step_basis(conn)
+        m = re.fullmatch(r"/process/step-results", path) or \
+            re.fullmatch(r"/process/step/results", path)
+        if m:
+            return self.step_results(conn)
         raise ApiError(404, "not_found", "未知路径")
 
     # ---- POST 路由 ----
@@ -1158,6 +1209,23 @@ class Handler(BaseHTTPRequestHandler):
             (r"^/lessons/([^/]+)/start$", self.start_lesson),
             (r"^/lessons/([^/]+)/cancel$", self.cancel_lesson),
             (r"^/lessons/([^/]+)/plan$", self.plan_lesson),
+            # -- 步结算模式 --
+            (r"^/experiments/([^/]+)/step-mode$", self.enable_step_mode),
+            (r"^/experiments/([^/]+)/step/enable$", self.enable_step_mode),
+            (r"^/experiments/([^/]+)/step-instructions$",
+             self.create_step_instruction),
+            (r"^/experiments/([^/]+)/step-instruction$",
+             self.create_step_instruction),
+            (r"^/experiments/([^/]+)/step-instructions/([^/]+)/(replace|revoke)$",
+             self.mutate_step_instruction),
+            (r"^/experiments/([^/]+)/step/instructions$",
+             self.create_step_instruction),
+            (r"^/step-instructions/([^/]+)/(replace|revoke)$",
+             self.mutate_step_instruction_global),
+            (r"^/process/step-submit$", self.submit_step),
+            (r"^/process/step/submit$", self.submit_step),
+            (r"^/process/step-results/submit$", self.submit_step),
+            (r"^/process/step$", self.submit_step),
         ]
         for pattern, handler in routes:
             m = re.fullmatch(pattern, path)
@@ -1272,13 +1340,16 @@ class Handler(BaseHTTPRequestHandler):
             "WHERE experiment_id=? ORDER BY name", (experiment_id,)
         ).fetchall()
         chans = conn.execute(
-            "SELECT id, sender, receiver, seq FROM channels "
-            "WHERE experiment_id=? ORDER BY seq", (experiment_id,)
+            "SELECT c.id, c.sender, c.receiver, c.seq, "
+            "d.min_steps AS min_steps FROM channels c "
+            "LEFT JOIN step_channel_durations d ON d.channel_id=c.id "
+            "WHERE c.experiment_id=? ORDER BY c.seq", (experiment_id,)
         ).fetchall()
         return self._send_json(200, {
             "id": exp["id"], "name": exp["name"],
             "partitions": [dict(r) for r in parts],
             "channels": [dict(r) for r in chans],
+            "step_mode_enabled": stepmode.get_mode_row(conn, experiment_id) is not None,
         })
 
     def list_runs(self, conn, experiment_id):
@@ -1324,6 +1395,7 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
     def send_message(self, conn, body):
         grant = authenticate(conn, self.headers)
+        assert_legacy_endpoints_blocked(conn, grant)
         run = assert_active_run(conn, grant["run_id"])
         channel_id = require_str(body, "channel_id")
         content = body.get("content")
@@ -1361,6 +1433,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def get_inbox(self, conn):
         grant = authenticate(conn, self.headers)
+        assert_legacy_endpoints_blocked(conn, grant)
         run = get_run(conn, grant["run_id"])
         pname = conn.execute(
             "SELECT name FROM partitions WHERE id=?", (grant["partition_id"],)
@@ -1418,6 +1491,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def apply_message(self, conn, body):
         grant = authenticate(conn, self.headers)
+        assert_legacy_endpoints_blocked(conn, grant)
         run = assert_active_run(conn, grant["run_id"])
         message_id = require_str(body, "message_id")
         pname = conn.execute(
@@ -1496,6 +1570,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def register_checkpoint(self, conn, body):
         grant = authenticate(conn, self.headers)
+        assert_legacy_endpoints_blocked(conn, grant)
         run = assert_active_run(conn, grant["run_id"])
         seq = body.get("progress_seq")
         state_label = require_str(body, "state_label")
@@ -1541,6 +1616,10 @@ class Handler(BaseHTTPRequestHandler):
         if run["status"] != "active":
             raise ApiError(409, "run_not_active", f"运行状态为 {run['status']}，无法暂停")
 
+        # 步结算模式：保存逻辑步正式进度 / 指令 / 在途正式消息，暂定结果留待重算。
+        if stepmode.get_mode_row(conn, run["experiment_id"]) is not None:
+            return 200, stepmode.pause_step_run(conn, run)
+
         result = compute_pause(conn, run)
 
         conn.execute("UPDATE runs SET status='paused', paused_at=? WHERE id=?",
@@ -1573,6 +1652,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(404, "not_found", "运行不属于该实验")
         if run["status"] != "paused":
             raise ApiError(409, "not_paused", "该运行未暂停")
+        if stepmode.get_mode_row(conn, run["experiment_id"]) is not None:
+            return self._send_json(200, stepmode.pause_snapshot_view(conn, run))
         parts = conn.execute(
             "SELECT p.name AS partition, pr.cutoff_seq, pr.state_label "
             "FROM pause_results pr JOIN partitions p ON p.id=pr.partition_id "
@@ -2045,6 +2126,66 @@ class Handler(BaseHTTPRequestHandler):
                              (lesson_id,)).fetchone()
         return 200, {"lesson": lesson_to_dict(conn, fresh, now),
                      "status": "planned", "rearranged": True}
+
+
+    # ------------------------------------------------------------------
+    # 步结算模式（step mode）：启用 / 指令 / 依据 / 提交 / 进度
+    # ------------------------------------------------------------------
+    def _query(self) -> dict:
+        return parse_qs(urlparse(self.path).query)
+
+    def enable_step_mode(self, conn, body, experiment_id):
+        get_experiment(conn, experiment_id)
+        return stepmode.enable_step_mode(conn, experiment_id, body)
+
+    def get_step_mode(self, conn, experiment_id):
+        get_experiment(conn, experiment_id)
+        return self._send_json(200, stepmode.mode_view(conn, experiment_id))
+
+    def create_step_instruction(self, conn, body, experiment_id):
+        get_experiment(conn, experiment_id)
+        return stepmode.create_instruction(conn, experiment_id, body)
+
+    def list_step_instructions(self, conn, experiment_id):
+        get_experiment(conn, experiment_id)
+        return self._send_json(
+            200, stepmode.list_instructions(conn, experiment_id, self._query()))
+
+    def mutate_step_instruction(self, conn, body, experiment_id, ins_id, action):
+        get_experiment(conn, experiment_id)
+        return stepmode.mutate_instruction(
+            conn, experiment_id, ins_id, action, body)
+
+    def mutate_step_instruction_global(self, conn, body, ins_id, action):
+        return stepmode.mutate_instruction_global(conn, ins_id, action, body)
+
+    def step_progress(self, conn, experiment_id):
+        get_experiment(conn, experiment_id)
+        return self._send_json(
+            200, stepmode.progress_view(conn, experiment_id, self._query()))
+
+    def step_overview(self, conn, experiment_id):
+        get_experiment(conn, experiment_id)
+        return self._send_json(
+            200, stepmode.overview_view(conn, experiment_id, self._query()))
+
+    def step_basis(self, conn):
+        grant = authenticate(conn, self.headers)
+        qs = self._query()
+        raw = (qs.get("step") or [None])[0]
+        try:
+            step = int(raw)
+        except (TypeError, ValueError):
+            raise ApiError(400, "bad_request", "查询参数 step 必须是整数步号")
+        return self._send_json(200, stepmode.basis_view(conn, grant, step))
+
+    def step_results(self, conn):
+        grant = authenticate(conn, self.headers)
+        return self._send_json(200, stepmode.own_results_view(conn, grant))
+
+    def submit_step(self, conn, body):
+        grant = authenticate(conn, self.headers)
+        return stepmode.submit_result(conn, grant, body)
 
 
 def build_server(db_path: str, port: int = 0) -> ThreadingHTTPServer:
