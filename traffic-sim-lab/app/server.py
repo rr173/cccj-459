@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scheduling  # noqa: E402
 from scheduling import Interval, Solution, Task, solve_schedule  # noqa: E402
 import stepmode  # noqa: E402  # 步结算模式（逻辑步 / 指令版本 / 暂定失效级联）
+import quotas  # noqa: E402  # 自习机时授权与核销（拨款 / 覆盖方案 / 时钟核销）
 
 # ---------------------------------------------------------------------------
 # 数据库结构
@@ -80,7 +81,8 @@ CREATE TABLE IF NOT EXISTS runs (
     experiment_id  TEXT NOT NULL REFERENCES experiments(id),
     status         TEXT NOT NULL CHECK(status IN ('active','paused','closed')),
     predecessor    TEXT REFERENCES runs(id),
-    source         TEXT NOT NULL DEFAULT 'manual' CHECK(source IN ('manual','lesson')),
+    source         TEXT NOT NULL DEFAULT 'manual'
+                   CHECK(source IN ('manual','lesson','study')),
     lesson_id      TEXT,
     created_at     TEXT NOT NULL,
     paused_at      TEXT
@@ -301,6 +303,7 @@ def configure(db_path: str) -> None:
         try:
             conn.executescript(SCHEMA)
             conn.executescript(stepmode.STEP_SCHEMA)
+            conn.executescript(quotas.QUOTA_SCHEMA)
             _migrate(conn)
         finally:
             conn.close()
@@ -316,6 +319,32 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE runs ADD COLUMN lesson_id TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_runs_lesson ON runs(lesson_id)")
+    # 旧库 runs 的 CHECK 只允许 manual/lesson：重建表以放行自习运行 source='study'。
+    ddl = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'"
+    ).fetchone()["sql"]
+    if "'study'" not in ddl:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute(
+            "CREATE TABLE runs_new ("
+            "id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL REFERENCES experiments(id), "
+            "status TEXT NOT NULL CHECK(status IN ('active','paused','closed')), "
+            "predecessor TEXT REFERENCES runs(id), "
+            "source TEXT NOT NULL DEFAULT 'manual' "
+            "  CHECK(source IN ('manual','lesson','study')), "
+            "lesson_id TEXT, created_at TEXT NOT NULL, paused_at TEXT)")
+        conn.execute(
+            "INSERT INTO runs_new(id, experiment_id, status, predecessor, source, "
+            "lesson_id, created_at, paused_at) "
+            "SELECT id, experiment_id, status, predecessor, source, lesson_id, "
+            "created_at, paused_at FROM runs")
+        conn.execute("DROP TABLE runs")
+        conn.execute("ALTER TABLE runs_new RENAME TO runs")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_runs_exp ON runs(experiment_id)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_runs_lesson ON runs(lesson_id)")
+        conn.execute("PRAGMA foreign_keys=ON")
     conn.execute(
         "INSERT OR IGNORE INTO clock_state(id, minute) VALUES (1, 0)")
 
@@ -1054,6 +1083,8 @@ class Handler(BaseHTTPRequestHandler):
             self._error(e)
         except stepmode.StepError as e:
             self._error(ApiError(e.status, e.code, e.message))
+        except quotas.QuotaError as e:
+            self._error(ApiError(e.status, e.code, e.message))
         except Exception as e:  # noqa: BLE001
             self._error(ApiError(500, "internal_error", str(e)))
 
@@ -1111,6 +1142,8 @@ class Handler(BaseHTTPRequestHandler):
             self._error(e)
         except stepmode.StepError as e:
             self._error(ApiError(e.status, e.code, e.message))
+        except quotas.QuotaError as e:
+            self._error(ApiError(e.status, e.code, e.message))
         except json.JSONDecodeError:
             self._error(ApiError(400, "bad_request", "请求体不是合法 JSON"))
         except Exception as e:  # noqa: BLE001
@@ -1159,6 +1192,20 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             return self.get_inbox(conn)
 
+        # -- 自习机时授权 / 核销查询 --
+        if path in ("/quota-allocations", "/quotas"):
+            return self.list_quota_allocations(conn)
+        m = re.fullmatch(r"/quota-allocations/([^/]+)", path) or \
+            re.fullmatch(r"/quotas/([^/]+)", path)
+        if m:
+            return self.get_quota_allocation(conn, m.group(1))
+        if path in ("/study-runs", "/study_runs"):
+            return self.list_study_runs(conn)
+        m = re.fullmatch(r"/study-runs/([^/]+)", path) or \
+            re.fullmatch(r"/study_runs/([^/]+)", path)
+        if m:
+            return self.get_study_run(conn, m.group(1))
+
         # -- 步结算模式（step mode）查询 --
         m = re.fullmatch(r"/experiments/([^/]+)/step-mode", path)
         if m:
@@ -1198,6 +1245,10 @@ class Handler(BaseHTTPRequestHandler):
             (r"^/machines$", self.create_machine),
             (r"^/experiments$", self.create_experiment),
             (r"^/experiments/([^/]+)/runs$", self.create_run),
+            (r"^/experiments/([^/]+)/study-runs$", self.start_study_run),
+            (r"^/experiments/([^/]+)/study/start$", self.start_study_run),
+            (r"^/quota-allocations$", self.create_quota_allocation),
+            (r"^/quota-allocations/([^/]+)(?:/adjust)?$", self.adjust_quota_allocation),
             (r"^/experiments/([^/]+)/runs/([^/]+)/pause$", self.pause_run),
             (r"^/process/messages$", self.send_message),
             (r"^/process/apply$", self.apply_message),
@@ -1375,6 +1426,62 @@ class Handler(BaseHTTPRequestHandler):
         )
         return 201, info
 
+    def start_study_run(self, conn, body, experiment_id):
+        """自习开跑 / 接跑：机时覆盖校验 + 原手工开跑机位条件，同事务落库。"""
+        get_experiment(conn, experiment_id)
+        assignments = body.get("assignments")
+        if not isinstance(assignments, dict) or not assignments:
+            raise ApiError(400, "bad_request", "assignments 必须是 {分区名: 机器名} 对象")
+        group_id = body.get("group_id", body.get("group"))
+        if not isinstance(group_id, str) or not group_id.strip():
+            raise ApiError(400, "bad_request", "group_id 必须是非空字符串")
+        group_id = group_id.strip()
+
+        now = current_minute(conn)
+        deadline = body.get("deadline_minute",
+                            body.get("deadline", body.get("end_minute", body.get("end"))))
+        if not isinstance(deadline, bool) and isinstance(deadline, int):
+            pass
+        else:
+            raise ApiError(400, "bad_request", "deadline_minute 必须是整数分钟")
+        if deadline <= now:
+            raise ApiError(409, "deadline_in_past",
+                           f"最晚运行分钟必须晚于当前分钟 {now}（收到 {deadline}）")
+
+        partitions = conn.execute(
+            "SELECT id FROM partitions WHERE experiment_id=?", (experiment_id,)
+        ).fetchall()
+        machine_count = len(partitions)
+
+        # 先在不落库的前提下，求“本次运行 + 全部在途自习运行”的完整覆盖方案。
+        full_plan = quotas.solve_for_new_run(
+            conn, group_id, now, deadline, machine_count)
+        candidate_plan = [
+            (minute, allocation_id, units)
+            for (run_key, minute), splits in full_plan.items()
+            if run_key == "__new__"
+            for allocation_id, units in splits
+        ]
+
+        # 机位按原手工开跑的条件放行（占用 / 检修 / 课表余量）。
+        info = create_run_records(
+            conn, experiment_id, assignments,
+            source="study", manual_guard=True,
+        )
+        # 用整体方案替换全部预留（未用额度可重排，已核销用量不动）。
+        quotas.insert_study_run(
+            conn, info["run_id"], experiment_id, group_id,
+            now, deadline, full_plan)
+
+        return 201, {
+            "run_id": info["run_id"], "mode": info["mode"],
+            "predecessor": info["predecessor"], "grants": info["grants"],
+            "group_id": group_id, "clock_minute": now,
+            "authorization_interval": [now, deadline],
+            "deadline_minute": deadline,
+            "coverage_plan": quotas.encode_plan(candidate_plan),
+        }
+
     def get_run(self, conn, experiment_id, run_id):
         get_experiment(conn, experiment_id)
         run = get_run(conn, run_id)
@@ -1385,10 +1492,11 @@ class Handler(BaseHTTPRequestHandler):
             "FROM grants g JOIN partitions p ON p.id=g.partition_id "
             "WHERE g.run_id=? ORDER BY p.name", (run_id,)
         ).fetchall()
-        return self._send_json(200, {
-            "run": dict(run),
-            "grants": [dict(r) for r in grants],
-        })
+        payload = {"run": dict(run), "grants": [dict(r) for r in grants]}
+        quota_info = quotas.quota_info_for_run(conn, run_id)
+        if quota_info is not None:
+            payload["quota"] = quota_info
+        return self._send_json(200, payload)
 
     # ------------------------------------------------------------------
     # 进程回报：发送 / 应用 / 检查点
@@ -1608,42 +1716,57 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
     # 暂停
     # ------------------------------------------------------------------
+    def perform_pause(self, conn, run, pause_minute: int | None = None):
+        """执行一次暂停（手动暂停或时钟越过截止分钟自动暂停），返回暂停回执。
+
+        步结算模式走 stepmode 快照；普通模式走逐分区检查点算法。
+        自习运行额外把计费终点收缩到暂停分钟、释放其后的机时预留。
+        """
+        run_id = run["id"]
+        if run["status"] != "active":
+            raise ApiError(409, "run_not_active",
+                           f"运行状态为 {run['status']}，无法暂停")
+
+        if stepmode.get_mode_row(conn, run["experiment_id"]) is not None:
+            receipt = stepmode.pause_step_run(conn, run)
+        else:
+            result = compute_pause(conn, run)
+            conn.execute("UPDATE runs SET status='paused', paused_at=? WHERE id=?",
+                         (now_iso(), run_id))
+            for row in result["partitions"]:
+                conn.execute(
+                    "INSERT INTO pause_results(run_id, partition_id, cutoff_seq, state_label) "
+                    "VALUES (?,?,?,?)",
+                    (run_id, row["partition_id"], row["cutoff_seq"], row["state_label"]),
+                )
+            for row in result["messages"]:
+                conn.execute(
+                    "INSERT INTO pause_messages(run_id, message_id, status) VALUES (?,?,?)",
+                    (run_id, row["message_id"], row["status"]),
+                )
+            receipt = {"run_id": run_id, "status": "paused",
+                       "partitions": [
+                           {k: v for k, v in r.items() if k != "partition_id"}
+                           for r in result["partitions"]
+                       ],
+                       "messages": [
+                           {"message_id": r["message_id"], "status": r["status"]}
+                           for r in result["messages"]
+                       ]}
+
+        if pause_minute is None:
+            pause_minute = current_minute(conn)
+        billing = quotas.note_run_paused(conn, run_id, pause_minute)
+        if billing:
+            receipt["study_billing"] = billing
+        return receipt
+
     def pause_run(self, conn, body, experiment_id, run_id):
         get_experiment(conn, experiment_id)
         run = get_run(conn, run_id)
         if run["experiment_id"] != experiment_id:
             raise ApiError(404, "not_found", "运行不属于该实验")
-        if run["status"] != "active":
-            raise ApiError(409, "run_not_active", f"运行状态为 {run['status']}，无法暂停")
-
-        # 步结算模式：保存逻辑步正式进度 / 指令 / 在途正式消息，暂定结果留待重算。
-        if stepmode.get_mode_row(conn, run["experiment_id"]) is not None:
-            return 200, stepmode.pause_step_run(conn, run)
-
-        result = compute_pause(conn, run)
-
-        conn.execute("UPDATE runs SET status='paused', paused_at=? WHERE id=?",
-                     (now_iso(), run_id))
-        for row in result["partitions"]:
-            conn.execute(
-                "INSERT INTO pause_results(run_id, partition_id, cutoff_seq, state_label) "
-                "VALUES (?,?,?,?)",
-                (run_id, row["partition_id"], row["cutoff_seq"], row["state_label"]),
-            )
-        for row in result["messages"]:
-            conn.execute(
-                "INSERT INTO pause_messages(run_id, message_id, status) VALUES (?,?,?)",
-                (run_id, row["message_id"], row["status"]),
-            )
-        return 200, {"run_id": run_id, "status": "paused",
-                     "partitions": [
-                         {k: v for k, v in r.items() if k != "partition_id"}
-                         for r in result["partitions"]
-                     ],
-                     "messages": [
-                         {"message_id": r["message_id"], "status": r["status"]}
-                         for r in result["messages"]
-                     ]}
+        return 200, self.perform_pause(conn, run)
 
     def get_pause(self, conn, experiment_id, run_id):
         get_experiment(conn, experiment_id)
@@ -1713,17 +1836,25 @@ class Handler(BaseHTTPRequestHandler):
             conn.execute("UPDATE clock_state SET minute=minute+? WHERE id=1",
                          (increment,))
             minute = now + increment
-            return 200, {"minute": minute, "advanced": increment}
-        target = body.get("minute", body.get("to"))
-        if target is not None:
+        else:
+            target = body.get("minute", body.get("to"))
+            if target is None:
+                raise ApiError(400, "bad_request",
+                               "必须提供正整数 minutes（推进量）或 minute（目标时刻）")
             target = as_minute(target, "minute")
             if target < now:
                 raise ApiError(409, "clock_moves_backward",
                                f"时钟只能向前推进：当前 {now}，请求 {target}")
             conn.execute("UPDATE clock_state SET minute=? WHERE id=1", (target,))
-            return 200, {"minute": target, "advanced": target - now}
-        raise ApiError(400, "bad_request",
-                       "必须提供正整数 minutes（推进量）或 minute（目标时刻）")
+            minute = target
+
+        # 推进后核销实际发生的机时，并对越过截止分钟的自习运行自动暂停。
+        settlement = quotas.settle_clock(
+            conn, now, minute,
+            pause_callback=lambda c, run, at: self.perform_pause(c, run, at),
+        )
+        return 200, {"minute": minute, "advanced": minute - now,
+                     "settlement": settlement}
 
     # ------------------------------------------------------------------
     # 检修登记
@@ -2127,6 +2258,41 @@ class Handler(BaseHTTPRequestHandler):
         return 200, {"lesson": lesson_to_dict(conn, fresh, now),
                      "status": "planned", "rearranged": True}
 
+
+    # ------------------------------------------------------------------
+    # 自习机时：拨款登记 / 调整 / 查询、自习运行查询
+    # ------------------------------------------------------------------
+    def create_quota_allocation(self, conn, body):
+        view = quotas.register_allocation(conn, body)
+        return 201, {"allocation": view, "status": "registered"}
+
+    def adjust_quota_allocation(self, conn, body, allocation_id):
+        view = quotas.adjust_allocation(conn, allocation_id, body)
+        return 200, {"allocation": view, "status": "adjusted"}
+
+    def list_quota_allocations(self, conn):
+        qs = parse_qs(urlparse(self.path).query)
+        group_id = (qs.get("group_id") or qs.get("group") or [None])[0]
+        return self._send_json(200, {
+            "clock_minute": current_minute(conn),
+            "allocations": quotas.list_allocations(conn, group_id),
+        })
+
+    def get_quota_allocation(self, conn, allocation_id):
+        return self._send_json(
+            200, {"allocation": quotas.allocation_run_breakdown(conn, allocation_id)})
+
+    def list_study_runs(self, conn):
+        qs = parse_qs(urlparse(self.path).query)
+        group_id = (qs.get("group_id") or qs.get("group") or [None])[0]
+        status = (qs.get("status") or [None])[0]
+        return self._send_json(200, {
+            "clock_minute": current_minute(conn),
+            "study_runs": quotas.list_study_runs(conn, group_id, status),
+        })
+
+    def get_study_run(self, conn, run_id):
+        return self._send_json(200, {"study_run": quotas.study_run_view(conn, run_id)})
 
     # ------------------------------------------------------------------
     # 步结算模式（step mode）：启用 / 指令 / 依据 / 提交 / 进度

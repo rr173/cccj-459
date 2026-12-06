@@ -1,4 +1,4 @@
-# 多机交通仿真实验——暂停 / 接跑 + 实训课表发布 / 到场放行管理后端
+# 多机交通仿真实验——暂停 / 接跑 + 实训课表发布 / 到场放行 + 自习机时授权核销管理后端
 
 职校实训机房多机交通仿真的机位与实验进度管理服务。工作进程与检查点文件均由
 客户端用短字符串（`process_token`、`state_label`、消息 `content`）模拟，
@@ -22,6 +22,11 @@
   暂定结果与暂定消息参与依据、依据变化导致的失效与级联重算、按
   `max(0, t-d)` 完成度公式自动正式完成、老师只看正式进度与实际指令、
   步模式暂停 / 换机器接跑 / 重启续报 / 请求号幂等 / 并发完整办理；
+- **自习机时授权与核销**：按小组名单 + 机房时钟有效区间 + 总额登记拨款；
+  自习开跑 / 接跑时对本次运行与全部在途自习运行做逐分钟全额覆盖校验（机时
+  可分摊多笔拨款），通过机位检查且存在覆盖方案才放行；时钟推进时按实际发生
+  分钟核销、到截止分钟自动暂停并保存接跑进度，提前暂停释放未用预留；
+  调整拨款总额须保住全部承诺；
 - 请求号幂等、并发与重启后的一致性。
 
 仅依赖 Python 3 标准库（`http.server` + `sqlite3`），无需安装任何第三方包。
@@ -41,9 +46,10 @@ python3 -I app/server.py --db /tmp/lab.db --port 8000
 
 ```bash
 cd traffic-sim-lab
-python3 -I -m unittest discover -s tests -v   # 76 个用例，全部走真实 HTTP 栈
+python3 -I -m unittest discover -s tests -v   # 111 个用例，全部走真实 HTTP 栈
 python3 -I scripts/demo_schedule.py          # 课表全流程可复跑演示（自带校验）
 python3 -I scripts/demo_step_mode.py         # 步结算模式全流程演示（自带校验）
+python3 -I scripts/demo_quotas.py            # 自习机时授权 / 核销全流程演示（自带校验）
 ```
 
 测试分四个文件：
@@ -54,6 +60,7 @@ python3 -I scripts/demo_step_mode.py         # 步结算模式全流程演示（
 | `tests/test_scheduling.py` | 13 | 排程求解器纯算法：顺序、班级 / 实验冲突、机器互斥、检修、固定机位、回溯 |
 | `tests/test_schedule.py` | 31 | 课表发布、时钟、检修保护、边界开跑、无机位重试、剩余课表保证、取消 / 调机、手工余量保护、并发开跑、重启重放 |
 | `tests/test_step_mode.py` | 20 | 步模式启用校验、指令生命周期 / 唯一 / 锁定、依据指纹与提交校验、到达下界、按步计入、`max(0,t-d)` 自动正式化、指令 / 前一步 / 消息增减失效级联与重算、暂停快照 / 换机接跑 / 重启续报 / 请求号重放、旧接口隔离、课表凭据集成、并发 |
+| `tests/test_quotas.py` | 35 | 拨款登记校验、覆盖不足 / 名单 / 区间边界（左闭右开）/ 多笔分摊、并行运行共享额度池、跨小组完整覆盖（最大流反例）、未用预留重排且已核销不可改挂、机位与检修条件复用、时钟逐分钟核销、截止自动暂停（含步模式）、跨多截止分钟一次推进、提前暂停释放余额、等待退机不计机时、调整总额保护、请求号重放、重启续核销、并发抢额度与并发推进 |
 
 每个用例使用独立临时数据库与随机端口，可任意重复运行。
 
@@ -595,6 +602,143 @@ python3 -I scripts/demo_step_mode.py
 
 ---
 
+# 自习机时授权与核销子系统
+
+值班员把机房课外自习的机时分笔拨给实训小组，用这些额度放行交通仿真，并在
+事后核对每次运行实际用了哪笔机时。本子系统在原服务上新增拨款、授权与核销
+能力；**普通课表与原有不计费的手工开跑仍走原流程，完全不受影响**。
+
+## 额度与计费模型
+
+- **拨款**（quota allocation）：可使用的**小组名单**、按机房时钟计算的有效
+  区间 `[start_minute, end_minute)`（左闭右开）与**非负整数机时总额**。
+  一笔拨款可服务多个小组；一笔运行的机时可以分摊给多笔拨款。
+- **计费单位**：按机房时钟每运行一分钟，**每台已授予的机器用掉 1 个单位**
+  （N 台机器运行 M 分钟即 N×M 机器分钟）。
+- 自习运行登记**小组、起始分钟与截止分钟（最晚运行到的机房分钟）**；截止
+  分钟必须晚于当前分钟。
+- 已核销的用量只增不改：**已用额度不能撤回，也不能事后改从另一笔扣**。
+- 尚未用到的预留允许在合法来源之间重新安排：每次授权 / 调整都从“已核销
+  用量 + 全部剩余需求”整体重新求解，并用新方案**整体替换未用预留**
+  （`quota_usage` 已核销行不动）；多种合法扣法任选一种。求解是带容量的
+  二分运输问题（左侧“运行×分钟”需求格、右侧拨款、拨款剩余总额为容量），
+  用 Dinic 最大流**完整判定**可行性并给出整数分笔方案，边按“最早到期
+  拨款优先”的顺序插入，输出确定可复跑。
+
+## 放行规则（开跑 / 接跑）
+
+`POST /experiments/{exp}/study-runs` 在**同一个写事务**内依次完成：
+
+1. 机位按**原手工开跑的条件**放行：机器已登记、未被未退出授予占用
+   （含等待退机的 `pending_exit`）、当前不在检修中，并通过手工开跑的
+   课表余量保护；任一机器不可用则整体不开始、不写任何额度记录。
+2. 对“本次运行 + 所有尚在自习的运行”做逐分钟全额覆盖校验：从当前分钟到
+   本次截止分钟，每分钟每台机器 1 单位，且某分钟只能由**名单含该小组、
+   区间覆盖该分钟**的拨款承担，各拨款累计承担不超过其总额。
+3. 存在覆盖方案才发放现有运行与进程凭据（复用 runs/grants，
+   `source='study'`），并把方案落为**预留** `quota_reservations`；无解返回
+   `409 quota_insufficient_coverage`，机位与额度原样保留，可稍后重试。
+
+## 时钟推进：核销与自动暂停
+
+`POST /clock/advance` 推进后在同一事务内：
+
+- 把每个在途自习运行在跨越区间内**实际发生**的分钟按预留写入
+  `quota_usage`（核销），并删除对应预留；
+- **登记后仍须为已经获准、尚未用到的机时留足额度**（预留与已用合计不超过
+  各笔总额，由授权与调整时的可行性校验保证）；
+- 到达截止分钟即按既有规则**自动暂停**对应运行（普通模式的检查点组合或
+  步模式快照，均保存接跑所需进度）；即使时钟一次越过多个截止分钟，
+  **各运行也只用到自己的截止分钟**；
+- 提前手动暂停时从暂停分钟起停止用量，删除其后预留，**余下额度可用于
+  其他运行**；
+- 旧进程停机确认前仍占原机位（`pending_exit`），**等待退机不计机时**，
+  原凭据也不能再推进仿真（写接口返回 `409 run_not_active`）。
+
+## 拨款调整的承诺保护
+
+`POST /quota-allocations/{id}/adjust` 修改总额前先做可行性校验：
+
+- 新总额低于该拨款**已核销用量** -> `409 quota_total_below_used`；
+- 新总额使任何在途自习运行的剩余预留无法继续兑现 ->
+  `409 quota_adjust_conflict`；
+- 任一校验失败都不写入；成功才更新总额。
+
+## 接口一览（自习机时部分）
+
+写操作（POST）仍必须带字符串 `request_id`：同号同体重送返回原回执（不重复
+扣款、不重复发放机位），同号异体 `409 request_id_conflict`。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/quota-allocations` | 登记拨款 `{groups:[小组...], start, end, total_minutes, name?, note?}`（`groups` 也可传单个 `group_id`；`start/end` 接受 `start_minute/end_minute` 别名） |
+| GET | `/quota-allocations`（别名 `/quotas`） | 全部拨款的总额 / 已用 / 预留 / 可用，可加 `?group_id=` 过滤 |
+| GET | `/quota-allocations/{id}` | 单笔拨款详情：总额、已用量、预留量及按运行的分笔扣款 / 预留 |
+| POST | `/quota-allocations/{id}/adjust`（或 `/quota-allocations/{id}`） | 调整总额 `{total_minutes}`，带全部承诺的可行性保护 |
+| POST | `/experiments/{exp}/study-runs`（别名 `.../study/start`） | 自习开跑 / 接跑 `{group_id, deadline_minute, assignments:{分区:机器}}` |
+| GET | `/study-runs`（别名 `/study_runs`） | 全部自习运行，可加 `?group_id=&status=active|paused|closed` |
+| GET | `/study-runs/{run_id}` | 单个自习运行：授权区间、实际用量、分笔扣款、剩余预留方案、授予机位 |
+| GET | `/experiments/{exp}/runs/{rid}` | 原运行详情对自习运行额外附 `quota` 小节 |
+| POST | `/clock/advance` | 原时钟接口，回执新增 `settlement`（核销明细 `settled` 与自动暂停 `auto_paused`） |
+| POST | `/experiments/{exp}/runs/{rid}/pause` | 原暂停接口，对自习运行回执附 `study_billing`（计费终点与用量小结） |
+
+### 登记与开跑请求 / 响应示例
+
+```jsonc
+// POST /quota-allocations
+{
+  "request_id": "qa-1",
+  "name": "实训处晚自习机时",
+  "groups": ["G1", "G2"],
+  "start": 0,
+  "end": 100,
+  "total_minutes": 40
+}
+// 201 -> allocation: { allocation_id, groups, interval:[0,100],
+//   total_minutes:40, used_minutes:0, reserved_minutes:0, available_minutes:40 }
+```
+
+```jsonc
+// POST /experiments/exp_xxx/study-runs（2 台机器、截止分钟 10，需 20 单位）
+{
+  "request_id": "study-1",
+  "group_id": "G1",
+  "deadline_minute": 10,
+  "assignments": {"A": "PC-01", "B": "PC-02"}
+}
+// 201 -> { run_id, mode:"start"|"resume", grants:[...], group_id,
+//   clock_minute, authorization_interval:[0,10], deadline_minute,
+//   coverage_plan:[ {allocation_id, units, minute_ranges:[[起,止)...]} ] }
+```
+
+- `coverage_plan` / 查询结果中的 `minute_ranges` 是连续分钟压缩后的
+  `[起, 止)` 区间列表；`deductions` 是**已实际核销**的分笔扣款，
+  `remaining_plan` 是尚未发生的预留方案。
+- 失败码：`400 bad_request`（区间 / 总额 / 名单 / 请求体不合法）、
+  `404 quota_not_found / study_run_not_found`、
+  `409 deadline_in_past / quota_insufficient_coverage /
+  quota_total_below_used / quota_adjust_conflict`，以及原机位相关的
+  `machine_unavailable / machine_under_maintenance / machine_reused` 等。
+- 同小组的并行自习运行落在**不同实验**上（同一实验仍保持“至多一个 active
+  运行”的既有约束）；额度池按小组在全部实验间共享。
+
+## 并发、重启与数据落地
+
+授权、核销、暂停、拨款调整都在 HTTP 写事务（`BEGIN IMMEDIATE`）内完成
+“校验 + 写入 + 幂等回执”，SQLite 单写者 + `busy_timeout` 把并发请求排成
+某个完整办理顺序：并发开跑按串行顺序占用额度（超额者 `409`），并发推进
+时钟各自推进且每笔机时只核销一次。拨款、预留、核销、自习运行与幂等表全部
+落 SQLite（WAL + 外键），重启后时钟、已用量与剩余预留完整恢复并可继续
+核销。旧版数据库启动时自动迁移（含 `runs` 表来源取值扩展到 `study`）。
+
+完整的、带逐句校验的可复跑本地示例：
+
+```bash
+python3 -I scripts/demo_quotas.py
+```
+
+---
+
 # 原有运行 / 暂停 / 接跑接口（保持不变）
 
 所有写操作（POST）请求体必须带字符串字段 `request_id`。
@@ -655,17 +799,20 @@ python3 -I scripts/demo_step_mode.py
 ```
 traffic-sim-lab/
 ├── app/
-│   ├── server.py          # HTTP 后端（标准库；建表、暂停算法、课表/时钟/检修/放行、步模式路由）
+│   ├── server.py          # HTTP 后端（标准库；建表、暂停算法、课表/时钟/检修/放行、步模式与机时路由）
 │   ├── scheduling.py      # 课表 CSP 求解器（候选时刻 + 机器名单 + 检修 + 固定机位）
-│   └── stepmode.py        # 步结算模式：步依据指纹、指令版本、失效级联、自动正式化、暂停快照
+│   ├── stepmode.py        # 步结算模式：步依据指纹、指令版本、失效级联、自动正式化、暂停快照
+│   └── quotas.py          # 自习机时：拨款 / 覆盖方案贪心 / 预留与核销 / 截止自动暂停 / 调整保护
 ├── scripts/
 │   ├── demo_schedule.py     # 课表全流程可复跑演示（进程内真实 HTTP + 自检）
-│   └── demo_step_mode.py    # 步结算模式全流程可复跑演示（封路指令 / 失效重算 / 暂停接跑）
+│   ├── demo_step_mode.py    # 步结算模式全流程可复跑演示（封路指令 / 失效重算 / 暂停接跑）
+│   └── demo_quotas.py       # 自习机时授权 / 核销全流程可复跑演示（分摊 / 核销 / 自动暂停 / 幂等）
 ├── tests/
 │   ├── __init__.py
 │   ├── test_server.py       # 原有 12 个端到端用例
 │   ├── test_scheduling.py   # 求解器 13 个单元用例
 │   ├── test_schedule.py     # 课表子系统 31 个端到端用例
-│   └── test_step_mode.py    # 步结算模式 20 个端到端用例
+│   ├── test_step_mode.py    # 步结算模式 20 个端到端用例
+│   └── test_quotas.py       # 自习机时授权 / 核销 28 个端到端用例
 └── README.md
 ```
